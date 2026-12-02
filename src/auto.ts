@@ -18,7 +18,7 @@ import {
 } from './assignments.js';
 import { dataDir, matchCourses, school, type Course } from './data.js';
 import * as documents from './documents.js';
-import { courseGrades, type Category } from './grades.js';
+import { courseGrades, findCourse, type Category } from './grades.js';
 import { pluginDir, prompt, runAgent, within, type AgentOptions, type AgentResult } from './llm.js';
 import * as canvas from './platforms/canvas/index.js';
 import { parseAnswer, quizText, timeLeft, unanswered } from './platforms/canvas/answers.js';
@@ -152,10 +152,9 @@ export interface ToolEvents {
 }
 
 /** Why a submit_assignment or post_discussion call can't go ahead because its files still have placeholders like `[TODO: ...]` */
-export async function unfinished(course: Course, tool: string, input: Record<string, any>): Promise<string | undefined> {
+export async function unfinished(dir: string, tool: string, input: Record<string, any>): Promise<string | undefined> {
 	const files: unknown[] =
 		tool == 'submit_assignment' ? [input.text_file, ...(input.files ?? [])] : tool == 'post_discussion' ? [input.file] : [];
-	const dir = courseDir(course);
 
 	const found: string[] = [];
 	for (const file of files) {
@@ -169,13 +168,20 @@ export async function unfinished(course: Course, tool: string, input: Record<str
 	return "These files still have placeholders, so they can't be submitted until they're filled in:\n" + found.join('\n');
 }
 
-/** The discussion topic of an assignment or a topic ID, as given to post_discussion */
-async function discussionOf(course: Course, assignment?: string, topic?: number): Promise<canvasTypes.DiscussionTopic | undefined> {
+/** The discussion topic of an assignment or a topic ID, as given to post_discussion, searching courses in progress when `course` is omitted */
+async function discussionOf(
+	sources: AssignmentSource[],
+	course: Course | undefined,
+	assignment?: string,
+	topic?: number
+): Promise<{ course: Course; topic: canvasTypes.DiscussionTopic } | undefined> {
 	if (assignment) {
 		if (!assignment.startsWith('canvas:')) throw new Error('Discussions are only supported for Canvas');
-		return canvas.assignmentDiscussion(course, Number(assignment.slice('canvas:'.length)));
+		const a = await getAssignment(sources, assignment, course);
+		const found = await canvas.assignmentDiscussion(a.course, Number(assignment.slice('canvas:'.length)));
+		return found && { course: a.course, topic: found };
 	}
-	if (topic !== undefined) return canvas.getDiscussion(course, topic);
+	if (topic !== undefined) return await canvas.findDiscussion(topic, course ? [course] : matchCourses());
 }
 
 /** What a submit_assignment call submits, in words */
@@ -185,7 +191,7 @@ const submissionText = ({ text_file, files, url }: { text_file?: string; files?:
 /** A question asking the student to approve a call to one of the tools that act on their behalf */
 export async function describeRequest(
 	sources: AssignmentSource[],
-	course: Course,
+	course: Course | undefined,
 	tool: string,
 	input: Record<string, any>
 ): Promise<string | undefined> {
@@ -195,7 +201,7 @@ export async function describeRequest(
 			return `Submit ${submissionText(input)} for ${a.name}?` + (input.comment ? ` (comment: "${input.comment}")` : '');
 		}
 		case 'mcp__eedu__post_discussion': {
-			const title = (await discussionOf(course, input.assignment, input.topic))?.title ?? 'the discussion';
+			const title = (await discussionOf(sources, course, input.assignment, input.topic))?.topic.title ?? 'the discussion';
 			return input.reply_to === undefined
 				? `Post ${input.file} to ${title}?`
 				: `Post ${input.file} as a reply to entry #${input.reply_to} in ${title}?`;
@@ -219,15 +225,35 @@ export interface ToolOptions extends quizzes.OpenOptions {
 	quizInstructions?: boolean;
 }
 
-export function eeduTools(sources: AssignmentSource[], course: Course, events: ToolEvents = {}, options: ToolOptions = {}) {
-	const dir = courseDir(course);
+/**
+ * Without a course, paths are relative to the school directory and can be written anywhere in it,
+ * and course-level tools need a course while assignments are looked up in every course in progress.
+ */
+export function eeduTools(sources: AssignmentSource[], course: Course | undefined, events: ToolEvents = {}, options: ToolOptions = {}) {
+	const dir = course ? courseDir(course) : data.dir;
 	const status = (text: string) => events.onStatus?.(text);
 	const openQuizzes = new Map<string, quizzes.OpenQuiz>();
+
+	const courseParam = z
+		.string()
+		.optional()
+		.describe(course ? 'Course ID or name, by default ' + course.name : 'Course ID or name');
+
+	const pickCourse = (query?: string): Course => {
+		if (query) return findCourse(query);
+		if (course) return course;
+		throw new Error(
+			'Give a course, one of: '
+				+ matchCourses()
+					.map(c => c.name)
+					.join(', ')
+		);
+	};
 
 	const openQuiz = async (assignment: Assignment): Promise<quizzes.OpenQuiz> => {
 		const opened = openQuizzes.get(assignment.id);
 		if (opened) return opened;
-		const quiz = await quizzes.open(course, quizAssignment(assignment), options);
+		const quiz = await quizzes.open(assignment.course, quizAssignment(assignment), options);
 		openQuizzes.set(assignment.id, quiz);
 		const remaining = timeLeft(quiz);
 		status(`Opened ${assignment.name}` + (remaining ? `, a timed quiz with ${remaining}` : ''));
@@ -243,6 +269,14 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 		const full = resolve(dir, path);
 		const allowed = access == 'write' ? [dir, studentProfile()] : [data.dir, pluginDir];
 		if (!within(full, allowed)) throw new Error(`${path} is outside of ${access == 'write' ? dir : data.dir}`);
+		return full;
+	};
+
+	/** A folder in a course's directory to download into */
+	const downloadDir = (target: Course, folder: string): string => {
+		const base = courseDir(target);
+		const full = resolve(base, folder);
+		if (!within(full, [base])) throw new Error(`${folder} is outside of ${base}`);
 		return full;
 	};
 
@@ -266,10 +300,11 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 		tool(
 			'get_course',
 			"Get the course: its term, grade categories, every assignment with due dates and scores, and the files in the course's directory",
-			{},
-			async () => {
-				status('Reading course ' + course.name);
-				return textResult(await courseText(sources, course));
+			{ course: courseParam },
+			async ({ course: query }) => {
+				const target = pickCourse(query);
+				status('Reading course ' + target.name);
+				return textResult(await courseText(sources, target));
 			},
 			readOnly
 		),
@@ -294,12 +329,12 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 				const assignment = await getAssignment(sources, id, course);
 				if (!id.startsWith('canvas:')) return textResult('Discussions are only supported for Canvas', true);
 
-				const topic = await canvas.assignmentDiscussion(course, Number(id.slice('canvas:'.length)));
+				const topic = await canvas.assignmentDiscussion(assignment.course, Number(id.slice('canvas:'.length)));
 				if (!topic) return textResult(assignment.name + ' is not a discussion', true);
 				status('Reading discussion ' + topic.title);
 
 				try {
-					return textResult(discussionText(topic, await canvas.viewDiscussion(course, topic.id)));
+					return textResult(discussionText(topic, await canvas.viewDiscussion(assignment.course, topic.id)));
 				} catch (e) {
 					if (!(e instanceof canvas.RequestError) || e.status != 403) throw e;
 					return textResult(discussionText(topic) + '\n\n' + e.message);
@@ -313,12 +348,15 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 			"Download the files linked from an assignment's description, such as the questions, templates, and rubrics. Files that already exist are kept.",
 			{
 				assignment: z.string().describe('Assignment ID, e.g. canvas:12345'),
-				folder: z.string().optional().describe('Folder in the course directory to save into, by default the course directory'),
+				folder: z
+					.string()
+					.optional()
+					.describe("Folder in the assignment's course directory to save into, by default the course directory"),
 			},
 			async ({ assignment: id, folder = '.' }) => {
 				const a = await getAssignment(sources, id, course);
 				status('Downloading files for ' + a.name);
-				const lines = await saveFiles(await attachments(sources, a), path(folder, 'write'));
+				const lines = await saveFiles(await attachments(sources, a), downloadDir(a.course, folder));
 				return textResult(lines.join('\n') || 'The assignment has no linked files');
 			}
 		),
@@ -326,12 +364,13 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 		tool(
 			'read_syllabus',
 			"Read the course's syllabus, description, and home page, and pages titled like a syllabus, and download syllabus files and the files they link into the syllabus folder of the course directory. Files that already exist are kept.",
-			{},
-			async () => {
-				if (course.canvas_id === undefined) return textResult('Syllabi can only be read from Canvas', true);
-				status('Reading the syllabus of ' + course.name);
-				const { pages, files } = await canvas.syllabus(course);
-				const lines = await saveFiles(files, path('syllabus', 'write'));
+			{ course: courseParam },
+			async ({ course: query }) => {
+				const target = pickCourse(query);
+				if (target.canvas_id === undefined) return textResult('Syllabi can only be read from Canvas', true);
+				status('Reading the syllabus of ' + target.name);
+				const { pages, files } = await canvas.syllabus(target);
+				const lines = await saveFiles(files, downloadDir(target, 'syllabus'));
 				const text = pages.map(page => `# ${page.title}\n\n${htmlToText(page.html).trim()}`);
 				if (lines.length) text.push('# Files\n\n' + lines.join('\n'));
 				return textResult(text.join('\n\n') || 'No syllabus found in Canvas');
@@ -427,7 +466,7 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 			},
 			async input => {
 				const { assignment: id, text_file, files, url, comment } = input;
-				const placeholders = await unfinished(course, 'submit_assignment', input);
+				const placeholders = await unfinished(dir, 'submit_assignment', input);
 				if (placeholders) return textResult(placeholders, true);
 				if ([text_file, files, url].filter(x => x !== undefined).length != 1)
 					return textResult('Give exactly one of text_file, files, or url', true);
@@ -459,16 +498,17 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 				reply_to: z.number().int().optional().describe('ID of the entry to reply to'),
 			},
 			async ({ assignment: id, topic: topicId, file, reply_to }) => {
-				const placeholders = await unfinished(course, 'post_discussion', { file });
+				const placeholders = await unfinished(dir, 'post_discussion', { file });
 				if (placeholders) return textResult(placeholders, true);
-				const topic = await discussionOf(course, id, topicId);
-				if (!topic) return textResult('Give the assignment of a discussion, or a topic', true);
+				const found = await discussionOf(sources, course, id, topicId);
+				if (!found) return textResult('Give the assignment of a discussion, or a topic', true);
+				const { topic } = found;
 
 				const message = toHTML(readText(path(file, 'write')));
 				const entry =
 					reply_to === undefined
-						? await canvas.postEntry(course, topic.id, message)
-						: await canvas.replyToEntry(course, topic.id, reply_to, message);
+						? await canvas.postEntry(found.course, topic.id, message)
+						: await canvas.replyToEntry(found.course, topic.id, reply_to, message);
 				events.onSubmit?.();
 				status(reply_to === undefined ? `Posted ${file} to ${topic.title}` : `Replied to entry #${reply_to} in ${topic.title}`);
 				return textResult(`Posted entry #${entry.id}`);
@@ -589,11 +629,11 @@ export interface SessionResult extends AgentResult {
 }
 
 /**
- * Options for running Claude in a course's directory with eedu's tools.
- * Claude can only write in the course's directory and to the student profile, and the student approves each submission and post.
+ * Options for running Claude with eedu's tools in a course's directory, or the school directory without a course.
+ * Claude can only write in that directory and to the student profile, and the student approves each submission and post.
  */
-function courseSession(sources: AssignmentSource[], course: Course, options: SessionOptions, events: ToolEvents): AgentOptions {
-	const dir = courseDir(course);
+function session(sources: AssignmentSource[], course: Course | undefined, options: SessionOptions, events: ToolEvents): AgentOptions {
+	const dir = course ? courseDir(course) : data.dir;
 	mkdirSync(dir, { recursive: true });
 	const tools = eeduTools(sources, course, events, { quizInstructions: options.quizInstructions, accessCode: options.accessCode });
 
@@ -605,7 +645,7 @@ function courseSession(sources: AssignmentSource[], course: Course, options: Ses
 		mcpServers: { eedu: createSdkMcpServer({ name: 'eedu', version: $pkg.version, tools }) },
 		allowedTools: tools.filter(t => !askTools.includes(t.name)).map(t => 'mcp__eedu__' + t.name),
 		askTools: askTools.map(name => 'mcp__eedu__' + name),
-		validate: (tool, input) => unfinished(course, tool.replace(/^mcp__eedu__/, ''), input),
+		validate: (tool, input) => unfinished(dir, tool.replace(/^mcp__eedu__/, ''), input),
 	};
 }
 
@@ -626,24 +666,24 @@ export interface AssignmentResult extends SessionResult {
 export async function assignment(sources: AssignmentSource[], a: Assignment, options: AssignmentOptions): Promise<AssignmentResult> {
 	let submitted = false;
 	const { followUp } = options;
-	const session = courseSession(sources, a.course, options, { onStatus: options.onStatus, onSubmit: () => (submitted = true) });
+	const agent = session(sources, a.course, options, { onStatus: options.onStatus, onSubmit: () => (submitted = true) });
 
 	const text = options.resume
 		? (options.instructions ?? '')
 		: prompt('assignment', {
 				assignment: a.id,
-				dir: session.dir,
+				dir: agent.dir,
 				notes: courseNotes(a.course),
 				profile: studentProfile(),
 				instructions: options.instructions ? "The student's instructions:\n" + options.instructions : '',
 			});
 
 	const result = await runAgent(text, {
-		...session,
+		...agent,
 		followUp: followUp && (async signal => (submitted ? undefined : await followUp(signal))),
 	});
 
-	return { ...result, dir: session.dir, submitted };
+	return { ...result, dir: agent.dir, submitted };
 }
 
 export interface ChatOptions extends SessionOptions {
@@ -651,37 +691,21 @@ export interface ChatOptions extends SessionOptions {
 	message: string;
 }
 
-/**
- * Talk with Claude about a course in its directory, or about school in general in the school directory when there's no course.
- * Without a course Claude has no eedu tools, and can write anywhere in the school directory.
- */
+/** Talk with Claude about a course in its directory, or about school in general in the school directory when there's no course */
 export async function chat(sources: AssignmentSource[], course: Course | undefined, options: ChatOptions): Promise<SessionResult> {
-	if (!course) {
-		mkdirSync(data.dir, { recursive: true });
-		const courses = matchCourses().map(c => `- ${c.name}: ${courseDir(c)}`);
-		const text = options.resume
-			? options.message
-			: prompt('chat', {
-					dir: data.dir,
-					profile: studentProfile(),
-					courses: courses.join('\n') || 'None',
-					message: options.message,
-				});
-		const result = await runAgent(text, { ...options, dir: data.dir, readable: [pluginDir], writable: [studentProfile()] });
-		return { ...result, dir: data.dir };
-	}
+	const agent = session(sources, course, options, { onStatus: options.onStatus });
 
-	const session = courseSession(sources, course, options, { onStatus: options.onStatus });
-
-	const text = options.resume
-		? options.message
-		: prompt('chat-course', {
-				course: course.name,
-				dir: session.dir,
-				notes: courseNotes(course),
+	const context = course
+		? prompt('chat-course', { course: course.name, dir: agent.dir, notes: courseNotes(course), profile: studentProfile() })
+		: prompt('chat', {
+				dir: agent.dir,
 				profile: studentProfile(),
-				message: options.message,
+				courses:
+					matchCourses()
+						.map(c => `- ${c.id} ${c.name}: ${courseDir(c)}`)
+						.join('\n') || 'None',
 			});
 
-	return { ...(await runAgent(text, session)), dir: session.dir };
+	const text = options.resume ? options.message : `${context}\n\nThe student's message:\n\n${options.message}`;
+	return { ...(await runAgent(text, agent)), dir: agent.dir };
 }

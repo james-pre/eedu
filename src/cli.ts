@@ -1115,7 +1115,7 @@ function agentHandlers(
 
 /** The question and details shown when asking the user to approve a tool call */
 async function approvalPrompt(tool: string, input: Record<string, any>, course?: Course): Promise<{ question: string; details: string[] }> {
-	const eedu = course && (await auto.describeRequest(assignmentSources, course, tool, input).catch(() => undefined));
+	const eedu = await auto.describeRequest(assignmentSources, course, tool, input).catch(() => undefined);
 	if (eedu) return { question: eedu, details: [] };
 
 	switch (tool) {
@@ -1164,7 +1164,7 @@ cli.command('chat')
 	.option('--YOLO', yoloHelp, false)
 	.action(async (query, options) => {
 		const course = query ? grades.findCourse(query) : undefined;
-		if (!course) io.log(dim('Without a course, Claude works in the school directory and cannot use the LMS.'));
+		if (!course) io.log(dim('Claude works in the school directory, and can read any course in progress.'));
 
 		const message = (await io.ask('Message for Claude: ')).trim();
 		if (!message) return;
