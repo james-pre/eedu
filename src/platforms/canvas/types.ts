@@ -145,10 +145,34 @@ export interface ModuleItem {
 
 	title: string;
 	type: 'File' | 'Page' | 'Discussion' | 'Assignment' | 'Quiz' | 'SubHeader' | 'ExternalUrl' | 'ExternalTool';
+	module_id: number;
+	/** Nesting level, from 0 */
+	indent: number;
 	/** The ID of the file, assignment, or other content, except for pages */
 	content_id?: number;
 	page_url?: string;
 	external_url?: string;
+	html_url?: string;
+	completion_requirement?: CompletionRequirement;
+	/** Only included with `include[]=content_details` */
+	content_details?: ModuleItemContentDetails;
+}
+
+export interface CompletionRequirement {
+	type: 'must_view' | 'must_submit' | 'must_contribute' | 'min_score' | 'min_percentage' | 'must_mark_done';
+	min_score?: number;
+	min_percentage?: number;
+	/** Only for students */
+	completed?: boolean;
+}
+
+export interface ModuleItemContentDetails {
+	points_possible?: number;
+	due_at?: string | null;
+	unlock_at?: string | null;
+	lock_at?: string | null;
+	locked_for_user?: boolean;
+	lock_explanation?: string;
 }
 
 export interface Module {
@@ -158,8 +182,23 @@ export interface Module {
 	items?: ModuleItem[];
 	context_id: number;
 	context_type: string;
+	unlock_at?: string | null;
+	require_sequential_progress?: boolean;
+	prerequisite_module_ids?: number[];
+	/** Only for students */
+	state?: 'locked' | 'unlocked' | 'started' | 'completed';
+	completed_at?: string | null;
 
 	items_url: string;
+}
+
+export interface Page {
+	url: string;
+	title: string;
+	/** HTML, null when the page is empty */
+	body: string | null;
+	locked_for_user?: boolean;
+	lock_explanation?: string;
 }
 
 export interface Grade {

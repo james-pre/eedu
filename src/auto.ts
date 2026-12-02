@@ -136,6 +136,84 @@ function discussionText(topic: canvasTypes.DiscussionTopic, view?: canvasTypes.D
 	return lines.join('\n');
 }
 
+/** A topic with its entries, or just the topic when the student can't see them yet */
+async function readDiscussion(course: Course, topic: canvasTypes.DiscussionTopic): Promise<string> {
+	try {
+		return discussionText(topic, await canvas.viewDiscussion(course, topic.id));
+	} catch (e) {
+		if (!(e instanceof canvas.RequestError) || e.status != 403) throw e;
+		return discussionText(topic) + '\n\n' + e.message;
+	}
+}
+
+const localDate = (value?: string | null) => value && new Date(value).toLocaleString();
+
+function requirementText({ type, min_score, min_percentage, completed }: canvasTypes.CompletionRequirement): string {
+	const text = {
+		must_view: 'view',
+		must_submit: 'submit',
+		must_contribute: 'contribute',
+		must_mark_done: 'mark done',
+		min_score: `score at least ${min_score}`,
+		min_percentage: `score at least ${min_percentage}%`,
+	}[type];
+	return 'to complete: ' + text + (completed ? ' (done)' : '');
+}
+
+/** The kind of a module item, with the ID other tools use for it */
+function itemKind(item: canvasTypes.ModuleItem): string {
+	switch (item.type) {
+		case 'Assignment':
+			return 'assignment canvas:' + item.content_id;
+		case 'Discussion':
+			return 'discussion topic ' + item.content_id;
+		case 'Quiz':
+			return 'classic quiz';
+		case 'ExternalUrl':
+			return 'link';
+		case 'ExternalTool':
+			return 'external tool';
+		default:
+			return item.type.toLowerCase();
+	}
+}
+
+function modulesText(course: Course, modules: Awaited<ReturnType<typeof canvas.modules>>): string {
+	const lines = [`# Modules of ${course.name}`];
+
+	for (const module of modules) {
+		const details = [
+			module.state,
+			module.unlock_at && 'unlocks ' + localDate(module.unlock_at),
+			module.require_sequential_progress && 'items must be completed in order',
+		].filter(detail => detail);
+		lines.push('', `## ${module.name}` + (details.length ? ` (${details.join(', ')})` : ''), '');
+
+		for (const item of module.items) {
+			const indent = '  '.repeat(item.indent ?? 0);
+			if (item.type == 'SubHeader') {
+				lines.push(`${indent}- ${item.title}:`);
+				continue;
+			}
+
+			const content = item.content_details ?? {};
+			const details = [
+				itemKind(item),
+				content.due_at && 'due ' + localDate(content.due_at),
+				content.points_possible !== undefined && content.points_possible + ' points',
+				content.locked_for_user && 'locked',
+				item.completion_requirement && requirementText(item.completion_requirement),
+			].filter(detail => detail);
+			lines.push(`${indent}- ${item.id} ${item.title} (${details.join(', ')})`);
+		}
+
+		if (!module.items.length) lines.push('No items.');
+	}
+
+	if (!modules.length) lines.push('', 'The course has no modules.');
+	return lines.join('\n');
+}
+
 const textResult = (text: string, isError: boolean = false) => ({ content: [{ type: 'text' as const, text }], isError });
 
 const readOnly = { annotations: { readOnlyHint: true } };
@@ -332,15 +410,76 @@ export function eeduTools(sources: AssignmentSource[], course: Course | undefine
 				const topic = await canvas.assignmentDiscussion(assignment.course, Number(id.slice('canvas:'.length)));
 				if (!topic) return textResult(assignment.name + ' is not a discussion', true);
 				status('Reading discussion ' + topic.title);
-
-				try {
-					return textResult(discussionText(topic, await canvas.viewDiscussion(assignment.course, topic.id)));
-				} catch (e) {
-					if (!(e instanceof canvas.RequestError) || e.status != 403) throw e;
-					return textResult(discussionText(topic) + '\n\n' + e.message);
-				}
+				return textResult(await readDiscussion(assignment.course, topic));
 			},
 			readOnly
+		),
+
+		tool(
+			'get_modules',
+			"Get the course's modules in order, with each item's ID for read_module_item, the IDs of assignments and discussions, due dates, and what completes each item",
+			{ course: courseParam },
+			async ({ course: query }) => {
+				const target = pickCourse(query);
+				if (target.canvas_id === undefined) return textResult('Modules can only be read from Canvas', true);
+				status('Reading the modules of ' + target.name);
+				return textResult(modulesText(target, await canvas.modules(target)));
+			},
+			readOnly
+		),
+
+		tool(
+			'read_module_item',
+			"Read an item from the course's modules: a page's text, downloading the files it links; a file, downloading it; an assignment or discussion, like get_assignment or read_discussion; or a link's URL. Files that already exist are kept.",
+			{
+				course: courseParam,
+				item: z.number().int().describe('Module item ID, from get_modules'),
+				folder: z
+					.string()
+					.optional()
+					.describe('Folder in the course directory to save files into, by default the course directory'),
+			},
+			async ({ course: query, item: id, folder = '.' }) => {
+				const target = pickCourse(query);
+				if (target.canvas_id === undefined) return textResult('Modules can only be read from Canvas', true);
+				const item = (await canvas.modules(target)).flatMap(module => module.items).find(item => item.id == id);
+				if (!item) return textResult(`${target.name} has no module item ${id}`, true);
+				status('Reading ' + item.title);
+
+				switch (item.type) {
+					case 'Page': {
+						const page = await canvas.getPage(target, item.page_url!);
+						if (page.locked_for_user) return textResult(`${page.title} is locked: ${page.lock_explanation ?? ''}`, true);
+						const html = page.body ?? '';
+						const files: Attachment[] = [];
+						const lines = [];
+						for (const fileId of new Set(canvas.fileIds(html))) {
+							const file = await canvas.getFile(target, fileId).catch(() => undefined);
+							if (file) files.push(canvas.attachment(file));
+							else lines.push(`Couldn't get linked file ${fileId}`);
+						}
+						lines.push(...(await saveFiles(files, downloadDir(target, folder))));
+						const text = `# ${page.title}\n\n` + (htmlToText(html).trim() || 'The page is empty.');
+						return textResult(lines.length ? text + '\n\n# Files\n\n' + lines.join('\n') : text);
+					}
+					case 'File': {
+						const file = canvas.attachment(await canvas.getFile(target, item.content_id!));
+						return textResult((await saveFiles([file], downloadDir(target, folder))).join('\n'));
+					}
+					case 'Assignment':
+						return textResult(assignmentText(await getAssignment(sources, 'canvas:' + item.content_id, target)));
+					case 'Discussion':
+						return textResult(await readDiscussion(target, await canvas.getDiscussion(target, item.content_id!)));
+					case 'Quiz':
+						return textResult(`${item.title} is a classic quiz, which eedu can't open: ${item.html_url}`, true);
+					case 'ExternalUrl':
+						return textResult(`${item.title} links to ${item.external_url}`);
+					case 'ExternalTool':
+						return textResult(`${item.title} opens an external tool at ${item.external_url ?? item.html_url}`);
+					case 'SubHeader':
+						return textResult(item.title + ' is a heading, not an item', true);
+				}
+			}
 		),
 
 		tool(

@@ -39,11 +39,13 @@ export interface CanvasFile {
 /** IDs of the files linked from HTML */
 export const fileIds = (html: string) => [...html.matchAll(/\/files\/(\d+)/g)].map(match => Number(match[1]));
 
+export function getFile(course: Course, id: number): Promise<CanvasFile> {
+	return api<CanvasFile>('GET', `courses/${course.canvas_id}/files/${id}`);
+}
+
 /** Files linked from HTML, such as an assignment description */
 export async function linkedFiles(course: Course, html: string): Promise<Attachment[]> {
-	const files = await Promise.all(
-		[...new Set(fileIds(html))].map(id => api<CanvasFile>('GET', `courses/${course.canvas_id}/files/${id}`))
-	);
+	const files = await Promise.all([...new Set(fileIds(html))].map(id => getFile(course, id)));
 	return files.map(attachment);
 }
 
