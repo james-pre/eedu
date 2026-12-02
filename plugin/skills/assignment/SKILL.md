@@ -21,7 +21,7 @@ The prompt gives you the assignment ID, the course directory, the course notes, 
 ## Workflow
 
 1. **Read the assignment** with `get_assignment`, and the course with `get_course`.
-2. **Gather the materials.** Download linked files with `download_attachments`, then read all of them: PDFs and images with Read, office files with `read_document`. Overviews and rubrics hold point values, length limits, and format rules the question file leaves out. Check the syllabus for the citation policy if the notes don't have it.
+2. **Gather the materials.** Download linked files with `download_attachments`, and the readings, slides, and lecture notes for the assignment's week or topic from `get_modules` and `read_module_item`, then read all of them: PDFs and images with Read, office files with `read_document`. Overviews and rubrics hold point values, length limits, and format rules the question file leaves out. Check the syllabus for the citation policy if the notes don't have it.
 3. **Load the format skill:**
     - `eedu:written-homework` for problem sets and written responses submitted as a PDF.
     - `eedu:discussion-board` for discussion posts and replies.
