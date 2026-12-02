@@ -1148,6 +1148,43 @@ async function approvalPrompt(tool: string, input: Record<string, any>, course?:
 	}
 }
 
+const askAccessCode = async (quiz: string, rejected: boolean) =>
+	await io.ask(`${rejected ? 'That access code was rejected. ' : ''}Access code for ${quiz} (leave empty to skip): `);
+
+const askFollowUp = async (signal: AbortSignal) =>
+	(await askUnless('Message for Claude (leave empty to finish): ', signal))?.trim() || undefined;
+
+const yoloHelp = 'Allow file access, web requests, and Bash commands without asking, except for risky commands like sudo (implies -e)';
+
+cli.command('chat')
+	.description('Talk with Claude about a course, or about school in general, without starting on an assignment')
+	.argument('[course]', 'Course ID or name, supports partial matches and is case insensitive (by default no course)')
+	.option('-m, --model <model>', 'Claude model to use, by default ' + config.llm)
+	.option('-e, --accept-edits', "Use Claude's accept-edits permission mode", false)
+	.option('--YOLO', yoloHelp, false)
+	.action(async (query, options) => {
+		const course = query ? grades.findCourse(query) : undefined;
+		if (!course) io.log(dim('Without a course, Claude works in the school directory and cannot use the LMS.'));
+
+		const message = (await io.ask('Message for Claude: ')).trim();
+		if (!message) return;
+
+		const result = await auto.chat(assignmentSources, course, {
+			...agentHandlers(course),
+			model: options.model,
+			acceptEdits: options.acceptEdits || options.YOLO,
+			yolo: options.YOLO,
+			quizInstructions: true,
+			accessCode: askAccessCode,
+			onStatus: text => io.log(dim(text)),
+			onWarning: io.warn,
+			message,
+			followUp: askFollowUp,
+		});
+
+		console.log(dim(`Files are in ${result.dir} (estimated cost $${result.cost.toFixed(2)})`));
+	});
+
 cli_auto
 	.command('assignment')
 	.aliases(['asgn', 'ass'])
@@ -1157,11 +1194,7 @@ cli_auto
 	.option('-i, --instructions <text>', 'Extra instructions for Claude')
 	.option('-m, --model <model>', 'Claude model to use, by default ' + config.llm)
 	.option('-e, --accept-edits', "Use Claude's accept-edits permission mode", false)
-	.option(
-		'--YOLO',
-		'Allow file access, web requests, and Bash commands without asking, except for risky commands like sudo (implies -e)',
-		false
-	)
+	.option('--YOLO', yoloHelp, false)
 	.option('--no-quiz-instructions', "Don't show Claude the instructions of quizzes")
 	.action(async (id, options) => {
 		const a = await resolveAssignment(id, options.course, { pending: true });
@@ -1179,12 +1212,11 @@ cli_auto
 			acceptEdits: options.acceptEdits || options.YOLO,
 			yolo: options.YOLO,
 			quizInstructions: options.quizInstructions,
-			accessCode: async (quiz, rejected) =>
-				await io.ask(`${rejected ? 'That access code was rejected. ' : ''}Access code for ${quiz} (leave empty to skip): `),
+			accessCode: askAccessCode,
 			onStatus: text => io.log(dim(text)),
 			onWarning: io.warn,
 			instructions: options.instructions,
-			followUp: async signal => (await askUnless('Message for Claude (leave empty to finish): ', signal))?.trim() || undefined,
+			followUp: askFollowUp,
 		});
 
 		console.log(styleText('dim', `Files are in ${result.dir} (estimated cost $${result.cost.toFixed(2)})`));

@@ -16,7 +16,7 @@ import {
 	type Attachment,
 	type Submission,
 } from './assignments.js';
-import { dataDir, school, type Course } from './data.js';
+import { dataDir, matchCourses, school, type Course } from './data.js';
 import * as documents from './documents.js';
 import { courseGrades, type Category } from './grades.js';
 import { pluginDir, prompt, runAgent, within, type AgentOptions, type AgentResult } from './llm.js';
@@ -578,48 +578,26 @@ export function eeduTools(sources: AssignmentSource[], course: Course, events: T
 /** Tools that act on the student's behalf, which always need their approval */
 const askTools = ['submit_assignment', 'post_discussion', 'submit_quiz'];
 
-export interface AssignmentOptions
+export interface SessionOptions
 	extends Omit<AgentOptions, 'dir' | 'readable' | 'writable' | 'mcpServers' | 'allowedTools' | 'askTools'>, ToolOptions {
-	/** Extra instructions from the student, or their feedback when continuing a session */
-	instructions?: string;
 	onStatus?: ToolEvents['onStatus'];
 }
 
-export interface AssignmentResult extends AgentResult {
-	/** The course directory, where Claude wrote its files */
+export interface SessionResult extends AgentResult {
+	/** Where Claude wrote its files */
 	dir: string;
-	/** Whether Claude submitted or posted anything */
-	submitted: boolean;
 }
 
 /**
- * Have Claude work on an assignment in its course's directory, using and updating the course notes and student profile.
+ * Options for running Claude in a course's directory with eedu's tools.
  * Claude can only write in the course's directory and to the student profile, and the student approves each submission and post.
- * The session ends once something is submitted, instead of asking for a follow-up.
  */
-export async function assignment(sources: AssignmentSource[], a: Assignment, options: AssignmentOptions): Promise<AssignmentResult> {
-	const dir = courseDir(a.course);
+function courseSession(sources: AssignmentSource[], course: Course, options: SessionOptions, events: ToolEvents): AgentOptions {
+	const dir = courseDir(course);
 	mkdirSync(dir, { recursive: true });
-	let submitted = false;
-	const { followUp } = options;
-	const tools = eeduTools(
-		sources,
-		a.course,
-		{ onStatus: options.onStatus, onSubmit: () => (submitted = true) },
-		{ quizInstructions: options.quizInstructions, accessCode: options.accessCode }
-	);
+	const tools = eeduTools(sources, course, events, { quizInstructions: options.quizInstructions, accessCode: options.accessCode });
 
-	const text = options.resume
-		? (options.instructions ?? '')
-		: prompt('assignment', {
-				assignment: a.id,
-				dir,
-				notes: courseNotes(a.course),
-				profile: studentProfile(),
-				instructions: options.instructions ? "The student's instructions:\n" + options.instructions : '',
-			});
-
-	const result = await runAgent(text, {
+	return {
 		...options,
 		dir,
 		readable: [data.dir, pluginDir],
@@ -627,9 +605,83 @@ export async function assignment(sources: AssignmentSource[], a: Assignment, opt
 		mcpServers: { eedu: createSdkMcpServer({ name: 'eedu', version: $pkg.version, tools }) },
 		allowedTools: tools.filter(t => !askTools.includes(t.name)).map(t => 'mcp__eedu__' + t.name),
 		askTools: askTools.map(name => 'mcp__eedu__' + name),
-		validate: (tool, input) => unfinished(a.course, tool.replace(/^mcp__eedu__/, ''), input),
+		validate: (tool, input) => unfinished(course, tool.replace(/^mcp__eedu__/, ''), input),
+	};
+}
+
+export interface AssignmentOptions extends SessionOptions {
+	/** Extra instructions from the student, or their feedback when continuing a session */
+	instructions?: string;
+}
+
+export interface AssignmentResult extends SessionResult {
+	/** Whether Claude submitted or posted anything */
+	submitted: boolean;
+}
+
+/**
+ * Have Claude work on an assignment in its course's directory, using and updating the course notes and student profile.
+ * The session ends once something is submitted, instead of asking for a follow-up.
+ */
+export async function assignment(sources: AssignmentSource[], a: Assignment, options: AssignmentOptions): Promise<AssignmentResult> {
+	let submitted = false;
+	const { followUp } = options;
+	const session = courseSession(sources, a.course, options, { onStatus: options.onStatus, onSubmit: () => (submitted = true) });
+
+	const text = options.resume
+		? (options.instructions ?? '')
+		: prompt('assignment', {
+				assignment: a.id,
+				dir: session.dir,
+				notes: courseNotes(a.course),
+				profile: studentProfile(),
+				instructions: options.instructions ? "The student's instructions:\n" + options.instructions : '',
+			});
+
+	const result = await runAgent(text, {
+		...session,
 		followUp: followUp && (async signal => (submitted ? undefined : await followUp(signal))),
 	});
 
-	return { ...result, dir, submitted };
+	return { ...result, dir: session.dir, submitted };
+}
+
+export interface ChatOptions extends SessionOptions {
+	/** The student's first message */
+	message: string;
+}
+
+/**
+ * Talk with Claude about a course in its directory, or about school in general in the school directory when there's no course.
+ * Without a course Claude has no eedu tools, and can write anywhere in the school directory.
+ */
+export async function chat(sources: AssignmentSource[], course: Course | undefined, options: ChatOptions): Promise<SessionResult> {
+	if (!course) {
+		mkdirSync(data.dir, { recursive: true });
+		const courses = matchCourses().map(c => `- ${c.name}: ${courseDir(c)}`);
+		const text = options.resume
+			? options.message
+			: prompt('chat', {
+					dir: data.dir,
+					profile: studentProfile(),
+					courses: courses.join('\n') || 'None',
+					message: options.message,
+				});
+		const result = await runAgent(text, { ...options, dir: data.dir, readable: [pluginDir], writable: [studentProfile()] });
+		return { ...result, dir: data.dir };
+	}
+
+	const session = courseSession(sources, course, options, { onStatus: options.onStatus });
+
+	const text = options.resume
+		? options.message
+		: prompt('chat-course', {
+				course: course.name,
+				dir: session.dir,
+				notes: courseNotes(course),
+				profile: studentProfile(),
+				message: options.message,
+			});
+
+	return { ...(await runAgent(text, session)), dir: session.dir };
 }
